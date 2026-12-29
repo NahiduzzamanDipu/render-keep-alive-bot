@@ -1,63 +1,95 @@
 # Render Keep-Alive Bot
 
-A small GitHub Actions workflow that sends an HTTP GET to a Render-hosted app every 10 minutes. It can help reduce idle cold starts during development and testing. It does **not** guarantee uptime: GitHub may delay or skip scheduled runs, and Render can still restart or sleep a free service.
+A small GitHub Actions workflow that sends an HTTP GET to a Render-hosted app on a 10-minute schedule, to reduce cold starts on Render's free plan.
 
-The workflow calls the app's lightweight `/healthz` endpoint by default. In this Django app, `/healthz` returns plain-text `ok` with HTTP 200, does not require login, and does not query or change the database. Set `HEALTH_PATH=/` to check the homepage instead.
+**This is a best-effort workaround, not an uptime guarantee.** GitHub often delays or skips scheduled runs, sometimes for hours. Render's free plan sleeps a service after about 15 minutes without traffic, so the app will still sleep whenever GitHub leaves a gap longer than that.
 
 ## Repository contents
 
 ```text
-.github/
-└── workflows/
-    └── keep-alive.yml
-README.md
-LICENSE
+render-keep-alive-bot/
+├── .github/
+│   └── workflows/
+│       └── keep-alive.yml
+├── LICENSE
+└── README.md
 ```
+
+## What each run does
+
+- Sends a GET to `TARGET_URL` + `HEALTH_PATH` and follows HTTPS redirects.
+- Allows 60 seconds per attempt, and retries up to 2 times with a 20-second wait between attempts.
+- Logs the HTTP status, response time and curl exit code of every attempt, then `SUCCESS` or `FAILURE`.
+- Exits 0 on a final HTTP 2xx response, and 1 otherwise.
+- Never overlaps another run: a concurrency group makes a second run wait.
+
+The default path is `/healthz`. In this Django app it returns `ok` without a login or a database query. Set `HEALTH_PATH` to `/` to request the homepage instead.
 
 ## Setup
 
-1. Create a new GitHub repository. Private is a good default for a personal utility repo. For example, with GitHub CLI:
+These steps recreate the repository from scratch with [GitHub CLI](https://cli.github.com/). Replace `OWNER` with your GitHub username.
+
+1. In a folder containing the files above, create the repository and push:
 
    ```sh
-   gh repo create NahiduzzamanDipu/render-keep-alive-bot --private
-   git clone https://github.com/NahiduzzamanDipu/render-keep-alive-bot.git
-   cd render-keep-alive-bot
-   ```
-
-2. Add `.github/workflows/keep-alive.yml`, `README.md`, and `LICENSE` from this project and push them to the repository's default branch:
-
-   ```sh
+   git init -b main
    git add .
    git commit -m "Add Render keep-alive workflow"
-   git push -u origin main
+   gh repo create OWNER/render-keep-alive-bot --private --source . --push
    ```
 
-3. In the repository, open **Settings → Secrets and variables → Actions → Variables** and select **New repository variable**. Add:
+   Read [Actions minutes](#actions-minutes) before choosing `--private` or `--public`.
 
-   | Name | Value |
-   | --- | --- |
-   | `TARGET_URL` | `https://shonali-shopno.onrender.com/` |
-   | `HEALTH_PATH` (optional) | `/healthz` |
+2. Add the repository variable:
 
-   `HEALTH_PATH` defaults to `/healthz`; use `/` for the homepage. Do not put credentials or tokens in the URL. This workflow needs no secrets.
+   ```sh
+   gh variable set TARGET_URL --repo OWNER/render-keep-alive-bot --body "https://shonali-shopno.onrender.com/"
+   ```
 
-4. Open the **Actions** tab. If GitHub asks, enable Actions for the repository. The scheduled run uses the default branch, so keep the workflow file on that branch.
+   On the website: **Settings → Secrets and variables → Actions → Variables → New repository variable**.
 
-## Run and inspect
+   | Name | Required | Value |
+   | --- | --- | --- |
+   | `TARGET_URL` | Yes | `https://shonali-shopno.onrender.com/` |
+   | `HEALTH_PATH` | No | Defaults to `/healthz` |
 
-- **Manual test:** open **Actions → Render keep-alive → Run workflow**, choose the default branch, then select **Run workflow**.
-- **Logs:** open the run, select the **Check Render endpoint** job, and expand **Send HTTP GET and report result**. Logs show only the final HTTP status, response time, and success/failure. The URL is omitted.
-- **Automatic runs:** the workflow schedule is `*/10 * * * *` (every 10 minutes). GitHub Actions schedules are best-effort and can be delayed during busy periods. A manual run is useful for an immediate check.
+   Use the site's base URL. It appears in the run logs, so never put credentials in it. The workflow needs no secrets.
 
-## Change the interval
+3. Open the **Actions** tab and enable workflows if GitHub asks. The schedule runs only from the default branch.
 
-Edit the `cron` expression in `.github/workflows/keep-alive.yml` and push the change to the default branch. For example, `*/15 * * * *` runs every 15 minutes. GitHub scheduled workflows have a minimum practical interval of five minutes, but they are not precise timers.
+4. Test it:
 
-The workflow uses a concurrency group so only one check for this repository can run at a time. Each request follows redirects, has a 10-second connection timeout and 25-second total timeout, and retries failures twice. HTTP 5xx responses and connection errors fail the run after retries. A successful check requires a final HTTP 2xx response.
+   ```sh
+   gh workflow run keep-alive.yml --repo OWNER/render-keep-alive-bot
+   gh run list --repo OWNER/render-keep-alive-bot
+   ```
 
-## Limitations
+   On the website: **Actions → Render keep-alive → Run workflow**.
 
-- GitHub schedule timing is not guaranteed; runs may be delayed or dropped.
-- This can reduce cold starts during development, but it cannot guarantee that Render remains awake or available.
-- The workflow consumes GitHub Actions minutes. Check your account's current included usage and limits.
-- No paid uptime service, Redis, or credentials are required.
+5. Confirm the schedule is enabled. The workflow should be listed as `active`, and runs with the `schedule` event should appear over time:
+
+   ```sh
+   gh workflow list --all --repo OWNER/render-keep-alive-bot
+   gh run list --event schedule --repo OWNER/render-keep-alive-bot
+   ```
+
+## Actions minutes
+
+GitHub rounds each job up to a full minute. A run every 10 minutes is up to about 4,320 runs, so at least 4,320 minutes, in a 30-day month.
+
+- **Private repository:** GitHub Free includes 2,000 minutes a month, shared by all your private repositories. If every scheduled run fires, the allowance runs out in about two weeks, and workflows in your other private repositories stop too.
+- **Public repository:** standard runners are free. The workflow, the target URL and the run logs become visible to everyone. GitHub also disables schedules in public repositories after 60 days without repository activity; re-enable the workflow from the **Actions** tab.
+
+To stay private within the allowance, use a longer interval. `*/30 * * * *` uses about 1,440 minutes, but is too infrequent to prevent sleeping.
+
+## Troubleshooting
+
+| Symptom | Meaning |
+| --- | --- |
+| `Set the TARGET_URL repository variable` | The variable is missing or does not start with `https://`. |
+| HTTP 502 or 503, then success | The service was asleep and started during the retries. |
+| HTTP 404 | `HEALTH_PATH` does not exist in the app. |
+| Status 000 | Connection error or 60-second timeout. |
+| No scheduled runs | GitHub is delaying or skipping them, the workflow is disabled, or the minutes are used up. |
+
+To pause the bot, run `gh workflow disable keep-alive.yml --repo OWNER/render-keep-alive-bot`.

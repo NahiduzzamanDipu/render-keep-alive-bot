@@ -5,8 +5,8 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: read
+# No checkout and no API calls, so the job token needs no access.
+permissions: {}
 
 concurrency:
   group: render-keep-alive
@@ -16,7 +16,8 @@ jobs:
   ping:
     name: Check Render endpoint
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # Worst case is 3 attempts x 60s plus 2 waits x 20s = 220s.
+    timeout-minutes: 5
     steps:
       - name: Send HTTP GET and report result
         shell: bash
@@ -24,10 +25,10 @@ jobs:
           TARGET_URL: ${{ vars.TARGET_URL }}
           HEALTH_PATH: ${{ vars.HEALTH_PATH }}
         run: |
-          set -Eeuo pipefail
+          set -uo pipefail
 
-          if [[ -z "${TARGET_URL:-}" ]]; then
-            echo "::error::Set the TARGET_URL repository variable."
+          if [[ "${TARGET_URL:-}" != https://* ]]; then
+            echo "::error::Set the TARGET_URL repository variable to an https:// URL."
             exit 1
           fi
 
@@ -38,26 +39,30 @@ jobs:
           fi
           target="${TARGET_URL%/}${health_path}"
 
-          echo "Sending HTTP GET (target URL omitted from logs)."
-          set +e
-          result="$(curl --silent --show-error --location --fail \
-            --connect-timeout 10 --max-time 25 \
-            --retry 2 --retry-delay 2 --retry-all-errors \
-            --output /dev/null --write-out '%{http_code}\n%{time_total}' \
-            "$target" 2>/dev/null)"
-          curl_exit=$?
-          set -e
+          max_attempts=3   # first try + 2 retries
+          retry_delay=20   # gives a sleeping Render service time to start
 
-          http_status="${result%%$'\n'*}"
-          response_time="${result#*$'\n'}"
-          if [[ -z "$http_status" ]]; then http_status="000"; fi
-          if [[ -z "$response_time" ]]; then response_time="unknown"; fi
+          for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+            curl_exit=0
+            result="$(curl --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' \
+              --max-time 60 --output /dev/null \
+              --write-out '%{http_code} %{time_total}' \
+              "$target")" || curl_exit=$?
+            read -r http_status response_time <<< "$result"
 
-          echo "HTTP status: $http_status"
-          echo "Response time: ${response_time}s"
-          if [[ "$curl_exit" -eq 0 && "$http_status" =~ ^2[0-9]{2}$ ]]; then
-            echo "Keep-alive check succeeded."
-          else
-            echo "::error::Keep-alive check failed (curl exit code $curl_exit)."
-            exit 1
-          fi
+            echo "Attempt $attempt/$max_attempts: HTTP status ${http_status:-000}, response time ${response_time:-unknown}s, curl exit code $curl_exit"
+
+            if [[ "$curl_exit" -eq 0 && "$http_status" =~ ^2[0-9]{2}$ ]]; then
+              echo "SUCCESS: keep-alive check passed."
+              exit 0
+            fi
+
+            if (( attempt < max_attempts )); then
+              echo "Retrying in ${retry_delay}s."
+              sleep "$retry_delay"
+            fi
+          done
+
+          echo "::error::FAILURE: keep-alive check failed after $max_attempts attempts."
+          exit 1
